@@ -73,6 +73,50 @@ impl Sealed for f32 {
 
 impl Primitive for f32 {}
 
+/// A PDF number whose original spelling is preserved when written.
+///
+/// [`Limits`](crate::Limits) records the absolute magnitude. Integer tokens
+/// saturate at `i32::MAX`. Tokens containing a decimal point are rounded to
+/// `f32` and saturate at `f32::MAX`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct NumberToken<'a>(&'a str);
+
+impl<'a> NumberToken<'a> {
+    /// Accepts an optional leading sign, at least one ASCII digit, and at most
+    /// one decimal point, as specified by PDF 1.7, section 7.3.3.
+    pub fn new(bytes: &'a [u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        let valid = whole.len() + fraction.len() > 0
+            && whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit());
+        valid.then_some(Self(text))
+    }
+
+    /// The original token bytes.
+    pub fn get(self) -> &'a [u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl Sealed for NumberToken<'_> {
+    const STARTS_WITH_DELIMITER: bool = false;
+
+    fn write(self, buf: &mut Buf) {
+        if self.0.contains('.') {
+            let value: f32 = self.0.parse().expect("validated PDF real");
+            buf.limits.register_real(value.abs().min(f32::MAX));
+        } else {
+            let magnitude =
+                self.0.parse::<i32>().map(i32::saturating_abs).unwrap_or(i32::MAX);
+            buf.limits.register_int(magnitude);
+        }
+        buf.extend(self.get());
+    }
+}
+
+impl Primitive for NumberToken<'_> {}
+
 /// A string object (any byte sequence).
 ///
 /// This is written as `(Thing)`.
@@ -1769,5 +1813,34 @@ mod tests {
             },
             b"<</Key1 12/Key2/Hi/Key3 false/Key4(A string)/Key5[23/Value]/Key6 null/Key7 23.4>>"
         );
+    }
+
+    #[test]
+    fn test_number_tokens() {
+        for invalid in
+            ["", ".", "+", "-", "---", "--5", "1.2.3", "1e5", " 1", "1 0 R", "١"]
+        {
+            assert_eq!(NumberToken::new(invalid.as_bytes()), None, "{invalid}");
+        }
+
+        for (spelling, int, real) in [
+            ("0", 1, 0.0),
+            ("+007", 7, 0.0),
+            ("5.0", 1, 5.0),
+            (".5", 1, 0.5),
+            ("4.", 1, 4.0),
+            ("-.002", 1, 0.002),
+            ("-2147483648", i32::MAX, 0.0),
+            ("4294967297", i32::MAX, 0.0),
+            ("9999999999999999999999999999999999999999.", 1, f32::MAX),
+        ] {
+            let token = NumberToken::new(spelling.as_bytes()).unwrap();
+            let mut chunk = Chunk::new();
+            chunk.indirect(Ref::new(1)).array().item(token).item(token);
+            let expected = format!("1 0 obj\n[{spelling} {spelling}]\nendobj\n\n");
+            assert_eq!(chunk.as_bytes(), expected.as_bytes());
+            assert_eq!(chunk.limits().int(), int, "{spelling}");
+            assert_eq!(chunk.limits().real(), real, "{spelling}");
+        }
     }
 }
