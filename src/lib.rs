@@ -201,8 +201,8 @@ pub use self::chunk::{Chunk, Settings};
 pub use self::content::Content;
 pub use self::object::{
     Array, Date, Dict, Filter, Finish, LanguageIdentifier, Name, Null, NumberToken, Obj,
-    Primitive, Rect, Ref, Rewrite, Str, Stream, TextStr, TextStrLike, TextStrWithLang,
-    TypedArray, TypedDict, Writer,
+    Primitive, Rect, Ref, Rewrite, Str, Stream, StreamDict, TextStr, TextStrLike,
+    TextStrWithLang, TypedArray, TypedDict, Writer,
 };
 
 use std::fmt::{self, Debug, Formatter};
@@ -425,7 +425,16 @@ impl Pdf {
     }
 }
 
-/// Writes completed chunks directly to a sink, retaining their object offsets.
+/// How a [streamed object](StreamingPdf::write_stream) records its byte length.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum StreamLength {
+    /// Write this exact byte count in the dictionary and verify it against the body.
+    Known(usize),
+    /// Write the measured byte count in a separate object with this fresh identifier.
+    Indirect(Ref),
+}
+
+/// Writes chunks and indirect streams directly to a sink, retaining their object offsets.
 pub struct StreamingPdf<W> {
     sink: Option<W>,
     offsets: Vec<(Ref, usize)>,
@@ -465,6 +474,62 @@ impl<W: Write> StreamingPdf<W> {
             chunk.offsets.iter().map(|&(id, offset)| (id, self.position + offset)),
         );
         self.position = end;
+        Ok(())
+    }
+
+    /// Write an indirect stream with a caller-supplied dictionary and encoded body.
+    ///
+    /// The dictionary excludes the top-level `/Length` entry, which this method writes.
+    /// With [`StreamLength::Indirect`], the length object immediately follows the stream.
+    /// Both object identifiers must be unique within the document.
+    ///
+    /// The body writer forwards borrowed bytes to the sink in bounded blocks.
+    /// A callback error, short sink write, I/O error, or length mismatch prevents
+    /// further writes and finalization.
+    pub fn write_stream(
+        &mut self,
+        id: Ref,
+        length: StreamLength,
+        dictionary: impl FnOnce(&mut StreamDict<'_>) -> io::Result<()>,
+        body: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut output = StreamOutput {
+            sink: self.sink.take().ok_or_else(failed_write)?,
+            position: Some(self.position),
+        };
+        if length == StreamLength::Indirect(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stream and length must have distinct object identifiers",
+            ));
+        }
+        let mut buf = Buf::new();
+        dictionary(&mut StreamDict::start(&mut buf, id, length))?;
+        buf.extend(b"\nstream\n");
+        output.write_all(&buf)?;
+
+        let start = output.position()?;
+        body(&mut output)?;
+        let actual = output.position()? - start;
+        if let StreamLength::Known(expected) = length {
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("stream length mismatch: expected {expected} bytes, wrote {actual}"),
+                ));
+            }
+        }
+
+        output.write_all(b"\nendstream\nendobj\n\n")?;
+        self.offsets.push((id, self.position));
+        if let StreamLength::Indirect(length_id) = length {
+            self.offsets.push((length_id, output.position()?));
+            buf.inner.clear();
+            Obj::indirect(&mut buf, length_id, Settings::default()).stream_length(actual);
+            output.write_all(&buf)?;
+        }
+        self.position = output.position()?;
+        self.sink = Some(output.sink);
         Ok(())
     }
 
@@ -518,8 +583,44 @@ impl<W: Write> StreamingPdf<W> {
     }
 }
 
+struct StreamOutput<W> {
+    sink: W,
+    // A failed write leaves the position unknown even if the callback ignores the error.
+    position: Option<usize>,
+}
+
+impl<W> StreamOutput<W> {
+    fn position(&self) -> io::Result<usize> {
+        self.position.ok_or_else(failed_write)
+    }
+}
+
+impl<W: Write> Write for StreamOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let start = self.position.take().ok_or_else(failed_write)?;
+        let end = start.checked_add(bytes.len()).ok_or_else(|| {
+            io::Error::other("PDF byte offset exceeds the address space")
+        })?;
+        const BLOCK_SIZE: usize = 64 * 1024;
+        for block in bytes.chunks(BLOCK_SIZE) {
+            if self.sink.write(block)? != block.len() {
+                return Err(io::Error::other("short PDF stream write"));
+            }
+        }
+        self.position = Some(end);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let position = self.position.take().ok_or_else(failed_write)?;
+        self.sink.flush()?;
+        self.position = Some(position);
+        Ok(())
+    }
+}
+
 fn failed_write() -> io::Error {
-    io::Error::other("previous PDF chunk write failed")
+    io::Error::other("previous PDF write failed")
 }
 
 /// The filters used for the xref stream.
@@ -918,6 +1019,19 @@ mod tests {
         let mut out = StreamingPdf::new(Fail { left: 20 }, 1, 7).unwrap();
         assert_eq!(out.write_chunk(&chunk).unwrap_err().to_string(), "write");
         assert!(out.finish(catalog, Ref::new(5)).is_err());
+        let mut out = StreamingPdf::new(Fail { left: usize::MAX }, 1, 7).unwrap();
+        let result = out.write_stream(
+            catalog,
+            StreamLength::Known(0),
+            |_| Ok(()),
+            |body| {
+                assert_eq!(body.flush().unwrap_err().to_string(), "flush");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(out.finish(catalog, Ref::new(5)).is_err());
+
         for (left, expected) in [(16 + chunk.len() + 4, "write"), (usize::MAX, "flush")] {
             let mut out = StreamingPdf::new(Fail { left }, 1, 7).unwrap();
             out.write_chunk(&chunk).unwrap();

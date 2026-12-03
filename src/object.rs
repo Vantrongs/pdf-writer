@@ -752,6 +752,12 @@ impl<'a> Obj<'a> {
         }
     }
 
+    pub(crate) fn stream_length(self, len: usize) {
+        self.primitive(
+            NumberToken::new(itoa::Buffer::new().format(len).as_bytes()).unwrap(),
+        );
+    }
+
     // Note: Arrays and dictionaries always start with a delimiter, so we don't
     // need to do any case distinction, unlike in `primitive`.
 
@@ -1144,6 +1150,40 @@ impl<'a, T> TypedDict<'a, T> {
         T: Writer<'a> + Rewrite<'b>,
     {
         <T as Rewrite>::Output::start(self.dict.insert(key))
+    }
+}
+
+/// Dictionary entries supplied by [`StreamingPdf::write_stream`]'s caller.
+pub struct StreamDict<'a>(Dict<'a>);
+
+impl<'a> StreamDict<'a> {
+    pub(crate) fn start(buf: &'a mut Buf, id: Ref, length: StreamLength) -> Self {
+        let mut dict = Obj::indirect(buf, id, Settings::default()).dict();
+        // The body and endstream marker precede the indirect object's endobj.
+        dict.indirect = false;
+        let entry = dict.insert(Name(b"Length"));
+        match length {
+            StreamLength::Known(len) => entry.stream_length(len),
+            StreamLength::Indirect(id) => entry.primitive(id),
+        }
+        Self(dict)
+    }
+
+    /// Start a dictionary entry. The top-level `/Length` key is reserved.
+    pub fn insert(&mut self, key: Name) -> io::Result<Obj<'_>> {
+        if key == Name(b"Length") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stream length is supplied by the writer",
+            ));
+        }
+        Ok(self.0.insert(key))
+    }
+
+    /// Write an entry with a primitive value.
+    pub fn pair<T: Primitive>(&mut self, key: Name, value: T) -> io::Result<&mut Self> {
+        self.insert(key)?.primitive(value);
+        Ok(self)
     }
 }
 
