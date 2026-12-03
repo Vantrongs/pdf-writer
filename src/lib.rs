@@ -434,6 +434,8 @@ pub enum StreamLength {
     Indirect(Ref),
 }
 
+const MAX_CLASSIC_LENGTH: u128 = 9_999_999_999;
+
 /// Writes chunks and indirect streams directly to a sink, retaining their object offsets.
 pub struct StreamingPdf<W> {
     sink: Option<W>,
@@ -465,9 +467,7 @@ impl<W: Write> StreamingPdf<W> {
     /// Append the objects in a chunk. A failed write prevents finalization.
     pub fn write_chunk(&mut self, chunk: &Chunk) -> io::Result<()> {
         let mut sink = self.sink.take().ok_or_else(failed_write)?;
-        let end = self.position.checked_add(chunk.len()).ok_or_else(|| {
-            io::Error::other("PDF byte offset exceeds the address space")
-        })?;
+        let end = checked_pdf_end(self.position, chunk.len(), self.xref_streams)?;
         sink.write_all(chunk.as_bytes())?;
         self.sink = Some(sink);
         self.offsets.extend(
@@ -484,8 +484,8 @@ impl<W: Write> StreamingPdf<W> {
     /// Both object identifiers must be unique within the document.
     ///
     /// The body writer forwards borrowed bytes to the sink in bounded blocks.
-    /// A callback error, short sink write, I/O error, or length mismatch prevents
-    /// further writes and finalization.
+    /// A callback error, invalid dictionary entry, zero-byte write on nonempty input,
+    /// unrecoverable I/O error, or length mismatch prevents further writes and finalization.
     pub fn write_stream(
         &mut self,
         id: Ref,
@@ -496,6 +496,7 @@ impl<W: Write> StreamingPdf<W> {
         let mut output = StreamOutput {
             sink: self.sink.take().ok_or_else(failed_write)?,
             position: Some(self.position),
+            xref_streams: self.xref_streams,
         };
         if length == StreamLength::Indirect(id) {
             return Err(io::Error::new(
@@ -504,11 +505,18 @@ impl<W: Write> StreamingPdf<W> {
             ));
         }
         let mut buf = Buf::new();
-        dictionary(&mut StreamDict::start(&mut buf, id, length))?;
+        {
+            let mut dict = StreamDict::start(&mut buf, id, length);
+            dictionary(&mut dict)?;
+            dict.validate()?;
+        }
         buf.extend(b"\nstream\n");
         output.write_all(&buf)?;
 
         let start = output.position()?;
+        if let StreamLength::Known(expected) = length {
+            checked_pdf_end(start, expected, self.xref_streams)?;
+        }
         body(&mut output)?;
         let actual = output.position()? - start;
         if let StreamLength::Known(expected) = length {
@@ -544,7 +552,6 @@ impl<W: Write> StreamingPdf<W> {
             catalog_id: Some(catalog),
             ..TrailerData::default()
         };
-        const MAX_CLASSIC_LENGTH: u128 = 9_999_999_999;
         const ENTRY_BYTES: u128 = 20;
         let size =
             1 + i64::from(self.offsets.iter().map(|(id, _)| id.get()).max().unwrap_or(0));
@@ -561,10 +568,7 @@ impl<W: Write> StreamingPdf<W> {
             + trailer.len() as u128;
         let trailer = if length > MAX_CLASSIC_LENGTH {
             if !self.xref_streams {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "PDF 1.5 required for a file exceeding the classic cross-reference limit",
-                ));
+                return Err(classic_limit_error());
             }
             let pdf = Pdf {
                 chunk: Chunk { offsets: self.offsets, ..Chunk::with_capacity(0) },
@@ -587,6 +591,7 @@ struct StreamOutput<W> {
     sink: W,
     // A failed write leaves the position unknown even if the callback ignores the error.
     position: Option<usize>,
+    xref_streams: bool,
 }
 
 impl<W> StreamOutput<W> {
@@ -597,26 +602,63 @@ impl<W> StreamOutput<W> {
 
 impl<W: Write> Write for StreamOutput<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let start = self.position.take().ok_or_else(failed_write)?;
-        let end = start.checked_add(bytes.len()).ok_or_else(|| {
-            io::Error::other("PDF byte offset exceeds the address space")
-        })?;
         const BLOCK_SIZE: usize = 64 * 1024;
-        for block in bytes.chunks(BLOCK_SIZE) {
-            if self.sink.write(block)? != block.len() {
-                return Err(io::Error::other("short PDF stream write"));
+        let start = self.position()?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+
+        let block = &bytes[..bytes.len().min(BLOCK_SIZE)];
+        self.position = None;
+        // An offset error must not consume any of the caller's bytes.
+        checked_pdf_end(start, block.len(), self.xref_streams)?;
+        match self.sink.write(block) {
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte PDF stream write",
+            )),
+            Ok(n) if n <= block.len() => {
+                self.position = Some(start + n);
+                Ok(n)
+            }
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sink reported writing more bytes than supplied",
+            )),
+            Err(error) => {
+                if error.kind() == io::ErrorKind::Interrupted {
+                    self.position = Some(start);
+                }
+                Err(error)
             }
         }
-        self.position = Some(end);
-        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let position = self.position.take().ok_or_else(failed_write)?;
-        self.sink.flush()?;
-        self.position = Some(position);
-        Ok(())
+        self.position()?;
+        self.sink.flush().inspect_err(|error| {
+            if error.kind() != io::ErrorKind::Interrupted {
+                self.position = None;
+            }
+        })
     }
+}
+
+fn checked_pdf_end(start: usize, len: usize, xref_streams: bool) -> io::Result<usize> {
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| io::Error::other("PDF byte offset exceeds the address space"))?;
+    if !xref_streams && end as u128 > MAX_CLASSIC_LENGTH {
+        return Err(classic_limit_error());
+    }
+    Ok(end)
+}
+
+fn classic_limit_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "PDF 1.5 required for a file exceeding the classic cross-reference limit",
+    )
 }
 
 fn failed_write() -> io::Error {
@@ -913,6 +955,17 @@ mod tests {
             out.position = start;
             out.finish(catalog, xref)
         };
+        let mut bytes = Vec::new();
+        let mut pdf = StreamingPdf::new(&mut bytes, 1, 4).unwrap();
+        pdf.position = LIMIT - chunk.len();
+        pdf.write_chunk(&chunk).unwrap();
+        assert_eq!(
+            pdf.write_chunk(&chunk).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(pdf.finish(catalog, xref).is_err());
+        assert_eq!(&bytes[16..], chunk.as_bytes());
+
         let suffix_len = finish(7, 1_000_000_000).unwrap().len() - 16 - chunk.len();
         let boundary = LIMIT - suffix_len;
         for minor in [4, 5, 7] {

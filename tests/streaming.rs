@@ -1,8 +1,9 @@
+use std::cell::Cell;
 use std::io::{self, Write};
 use std::str;
 
 use pdf_writer::writers::Catalog;
-use pdf_writer::{Chunk, Name, Ref, StreamLength, StreamingPdf};
+use pdf_writer::{Chunk, Name, Pdf, Ref, StreamLength, StreamingPdf};
 
 #[test]
 fn stream_lengths_payloads_and_classic_offsets() {
@@ -112,10 +113,46 @@ impl<F: FnMut(&[u8]) -> io::Result<usize>> Write for WriteFn<F> {
 }
 
 #[test]
+fn one_byte_writes_and_interruptions_preserve_bytes_and_offsets() {
+    let catalog = Ref::new(1);
+    let stream = Ref::new(2);
+    let payload = b"hello world";
+    let mut objects = Chunk::new();
+    objects.indirect(catalog).start::<Catalog>();
+    let mut expected = Pdf::new();
+    expected.catalog(catalog);
+    expected.stream(stream, payload);
+
+    let mut bytes = Vec::new();
+    let mut interrupts =
+        [b"%PDF-".as_slice(), b"2 0 obj", payload].into_iter().peekable();
+    let sink = WriteFn(|block: &[u8]| {
+        if interrupts.next_if(|prefix| block.starts_with(prefix)).is_some() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        bytes.push(block[0]);
+        Ok(1)
+    });
+    let mut pdf = StreamingPdf::new(sink, 1, 7).unwrap();
+    pdf.write_chunk(&objects).unwrap();
+    pdf.write_stream(
+        stream,
+        StreamLength::Known(payload.len()),
+        |_| Ok(()),
+        |body| {
+            assert_eq!(body.write(&[])?, 0);
+            body.write_all(payload)
+        },
+    )
+    .unwrap();
+    pdf.finish(catalog, Ref::new(3)).unwrap();
+    assert_eq!(interrupts.next(), None);
+    assert_eq!(bytes, expected.finish());
+}
+
+#[test]
 #[cfg(target_pointer_width = "64")]
 fn borrowed_blocks_and_wide_xref_offsets() {
-    use std::cell::Cell;
-
     // The sink retains only metadata while counting the entire logical file.
     let source = vec![0xab; 1024 * 1024];
     const REPEATS: usize = 10_000;
@@ -225,17 +262,19 @@ fn late_producer_error_and_length_mismatch_poison_the_pdf() {
 }
 
 #[test]
-fn short_and_failed_writes_poison_every_part_of_the_object() {
+fn invalid_counts_and_failed_writes_poison_every_part_of_the_object() {
     for prefix in [b"2 0 obj".as_slice(), b"payload", b"\nendstream", b"3 0 obj"] {
-        for short in [false, true] {
+        for kind in
+            [io::ErrorKind::WriteZero, io::ErrorKind::InvalidData, io::ErrorKind::Other]
+        {
             let mut emitted = Vec::new();
             let sink = WriteFn(|block: &[u8]| {
                 if block.starts_with(prefix) {
-                    if short {
-                        emitted.push(block[0]);
-                        return Ok(1);
-                    }
-                    return Err(io::Error::other("sink failure"));
+                    return match kind {
+                        io::ErrorKind::WriteZero => Ok(0),
+                        io::ErrorKind::InvalidData => Ok(block.len() + 1),
+                        _ => Err(io::Error::other("sink failure")),
+                    };
                 }
                 emitted.extend_from_slice(block);
                 Ok(block.len())
@@ -249,7 +288,7 @@ fn short_and_failed_writes_poison_every_part_of_the_object() {
                     body.write_all(b"first block")?;
                     let result = body.write_all(b"payload");
                     if prefix == b"payload" {
-                        assert!(result.is_err());
+                        assert_eq!(result.unwrap_err().kind(), kind);
                         assert!(body.write_all(b"retry").is_err());
                         return Ok(());
                     }
@@ -286,4 +325,146 @@ fn reserved_length_key_and_reused_length_id_are_rejected() {
         assert!(sink.starts_with(b"%PDF-"));
         assert!(!sink.windows(3).any(|s| s == b"obj"));
     }
+}
+
+#[test]
+fn large_write_reports_accepted_bytes_before_a_permanent_error() {
+    const BLOCK: usize = 64 * 1024;
+    let payload = vec![0xab; BLOCK + 1];
+    let accepted = Cell::new(0);
+    let sink = WriteFn(|block: &[u8]| {
+        if accepted.get() != 0 {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "sink failure"));
+        }
+        if block.starts_with(&[0xab]) {
+            assert_eq!(block, &payload[..BLOCK]);
+            accepted.set(block.len());
+        }
+        Ok(block.len())
+    });
+    let mut pdf = StreamingPdf::new(sink, 1, 7).unwrap();
+    let result = pdf.write_stream(
+        Ref::new(1),
+        StreamLength::Known(payload.len()),
+        |_| Ok(()),
+        |body| {
+            let count = body.write(&payload)?;
+            assert_eq!(count, BLOCK);
+            assert_eq!(count, accepted.get());
+            assert_eq!(
+                body.write(&payload[count..]).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            assert!(body.write(&[]).is_err());
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert!(pdf.finish(Ref::new(2), Ref::new(3)).is_err());
+}
+
+#[test]
+fn interrupted_stream_flush_can_be_retried() {
+    #[derive(Default)]
+    struct Sink {
+        interrupted: bool,
+    }
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.interrupted {
+                Ok(())
+            } else {
+                self.interrupted = true;
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        }
+    }
+
+    let mut pdf = StreamingPdf::new(Sink::default(), 1, 7).unwrap();
+    pdf.write_stream(
+        Ref::new(1),
+        StreamLength::Known(1),
+        |_| Ok(()),
+        |body| {
+            assert_eq!(body.flush().unwrap_err().kind(), io::ErrorKind::Interrupted);
+            body.flush()?;
+            body.write_all(b"x")
+        },
+    )
+    .unwrap();
+    pdf.finish(Ref::new(2), Ref::new(3)).unwrap();
+}
+
+#[test]
+fn discarded_dictionary_errors_and_abandoned_entries_poison_the_pdf() {
+    for reserved in [false, true] {
+        for another_entry in [false, true] {
+            let mut sink = Vec::new();
+            let mut pdf = StreamingPdf::new(&mut sink, 1, 7).unwrap();
+            let result = pdf.write_stream(
+                Ref::new(1),
+                StreamLength::Known(0),
+                |dict| {
+                    if reserved {
+                        let _ = dict.pair(Name(b"Length"), 1);
+                    } else {
+                        let _ = dict.insert(Name(b"Broken"))?;
+                    }
+                    if another_entry {
+                        assert!(dict.insert(Name(b"Next")).is_err());
+                    }
+                    Ok(())
+                },
+                |_| panic!("invalid dictionary reached the body"),
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(pdf.finish(Ref::new(2), Ref::new(3)).is_err());
+            assert!(!sink.windows(3).any(|s| s == b"obj"));
+        }
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn classic_limit_is_checked_before_known_bodies_and_during_indirect_bodies() {
+    const LIMIT: usize = 9_999_999_999;
+    let id = Ref::new(1);
+    for expected in [LIMIT + 1, LIMIT - 16] {
+        let mut pdf = StreamingPdf::new(io::sink(), 1, 4).unwrap();
+        let result = pdf.write_stream(
+            id,
+            StreamLength::Known(expected),
+            |_| Ok(()),
+            |_| panic!("unrepresentable stream reached the body"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(pdf.finish(id, Ref::new(3)).is_err());
+    }
+
+    let written = Cell::new(0);
+    let sink = WriteFn(|bytes: &[u8]| {
+        written.set(written.get() + bytes.len());
+        Ok(bytes.len())
+    });
+    let mut pdf = StreamingPdf::new(sink, 1, 4).unwrap();
+    let result = pdf.write_stream(
+        id,
+        StreamLength::Indirect(Ref::new(2)),
+        |_| Ok(()),
+        |body| {
+            let block = [0; 64 * 1024];
+            while written.get() < LIMIT {
+                body.write_all(&block[..block.len().min(LIMIT - written.get())])?;
+            }
+            assert_eq!(body.write(b"x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(written.get(), LIMIT);
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert!(pdf.finish(id, Ref::new(3)).is_err());
 }

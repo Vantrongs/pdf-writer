@@ -1154,7 +1154,11 @@ impl<'a, T> TypedDict<'a, T> {
 }
 
 /// Dictionary entries supplied by [`StreamingPdf::write_stream`]'s caller.
-pub struct StreamDict<'a>(Dict<'a>);
+pub struct StreamDict<'a> {
+    dict: Dict<'a>,
+    pending_value_at: Option<usize>,
+    rejected_length: bool,
+}
 
 impl<'a> StreamDict<'a> {
     pub(crate) fn start(buf: &'a mut Buf, id: Ref, length: StreamLength) -> Self {
@@ -1166,18 +1170,39 @@ impl<'a> StreamDict<'a> {
             StreamLength::Known(len) => entry.stream_length(len),
             StreamLength::Indirect(id) => entry.primitive(id),
         }
-        Self(dict)
+        Self {
+            dict,
+            pending_value_at: None,
+            rejected_length: false,
+        }
     }
 
-    /// Start a dictionary entry. The top-level `/Length` key is reserved.
-    pub fn insert(&mut self, key: Name) -> io::Result<Obj<'_>> {
-        if key == Name(b"Length") {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.rejected_length {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "stream length is supplied by the writer",
             ));
         }
-        Ok(self.0.insert(key))
+        if self.pending_value_at == Some(self.dict.buf.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stream dictionary entry has no value",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Start a dictionary entry. The top-level `/Length` key is reserved.
+    /// Write a value before starting another entry or returning from the callback.
+    pub fn insert(&mut self, key: Name) -> io::Result<Obj<'_>> {
+        if key == Name(b"Length") {
+            self.rejected_length = true;
+        }
+        self.validate()?;
+        let entry = self.dict.insert(key);
+        self.pending_value_at = Some(entry.buf.len());
+        Ok(entry)
     }
 
     /// Write an entry with a primitive value.
