@@ -318,7 +318,7 @@ impl Pdf {
         let xref_len =
             write_offsets(offsets, &mut PlainXRefWriter(&mut buf.inner)).unwrap();
 
-        trailer_data.finish_plain(buf, settings, xref_len, xref_offset)
+        trailer_data.finish_plain(buf, settings, i64::from(xref_len), xref_offset)
     }
 
     /// Write the cross-reference stream and file trailer and return the
@@ -377,7 +377,13 @@ impl Pdf {
         let field_width = determine_field_width(xref_offset);
 
         let mut writer = XRefStreamWriter::new(field_width);
-        let xref_len = write_offsets(offsets, &mut writer).unwrap();
+        let (xref_len, index) = if base == 0 {
+            (i64::from(write_offsets(offsets, &mut writer).unwrap()), None)
+        } else {
+            // A sparse object number alone can put a classic table over its length limit.
+            let (size, index) = writer.write_used_offsets(offsets);
+            (size, Some(index))
+        };
 
         let (xref_data, filter) = filter(writer.buf);
 
@@ -385,6 +391,9 @@ impl Pdf {
             Stream::start(Obj::indirect(&mut buf, xref_id, settings), &xref_data);
 
         stream.pair(Name(b"Type"), Name(b"XRef"));
+        if let Some(index) = index {
+            stream.insert(Name(b"Index")).array().items(index);
+        }
 
         if let Some(filter) = filter {
             match filter {
@@ -427,7 +436,7 @@ pub struct StreamingPdf<W> {
 impl<W: Write> StreamingPdf<W> {
     /// Write the header at the start of an empty sink. Buffer file sinks for efficiency.
     pub fn new(mut sink: W, major: u8, minor: u8) -> io::Result<Self> {
-        if major > 9 || minor > 9 {
+        if !matches!((major, minor), (1, 0..=7) | (2, 0)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid PDF version",
@@ -460,8 +469,8 @@ impl<W: Write> StreamingPdf<W> {
     }
 
     /// Write the cross-reference table and trailer, flush and return the sink.
-    /// Reserve a fresh `xref_id` for the cross-reference stream used if an object
-    /// offset exceeds ten digits. This requires PDF 1.5 or newer.
+    /// Reserve a fresh `xref_id` for the cross-reference stream used if the finished
+    /// file with a classic table would exceed 9,999,999,999 bytes (PDF 1.5+).
     ///
     /// Panics if any indirect reference id was used twice.
     pub fn finish(self, catalog: Ref, xref_id: Ref) -> io::Result<W> {
@@ -470,14 +479,26 @@ impl<W: Write> StreamingPdf<W> {
             catalog_id: Some(catalog),
             ..TrailerData::default()
         };
-        const MAX_TABLE_OFFSET: u64 = 9_999_999_999;
-        let trailer = if self.position as u64 > MAX_TABLE_OFFSET
-            && self.offsets.iter().any(|&(_, pos)| pos as u64 > MAX_TABLE_OFFSET)
-        {
+        const MAX_CLASSIC_LENGTH: u128 = 9_999_999_999;
+        const ENTRY_BYTES: u128 = 20;
+        let size =
+            1 + i64::from(self.offsets.iter().map(|(id, _)| id.get()).max().unwrap_or(0));
+        let header = plain_xref_header(size);
+        let trailer = trailer_data.finish_plain(
+            Buf::new(),
+            Settings::default(),
+            size,
+            self.position,
+        );
+        let length = self.position as u128
+            + header.len() as u128
+            + size as u128 * ENTRY_BYTES
+            + trailer.len() as u128;
+        let trailer = if length > MAX_CLASSIC_LENGTH {
             if !self.xref_streams {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "PDF 1.5 required for wide cross-reference offsets",
+                    "PDF 1.5 required for a file exceeding the classic cross-reference limit",
                 ));
             }
             let pdf = Pdf {
@@ -488,13 +509,8 @@ impl<W: Write> StreamingPdf<W> {
                 (bytes, None)
             })
         } else {
-            let size = write_offsets(self.offsets, &mut PlainXRefWriter(&mut sink))?;
-            trailer_data.finish_plain(
-                Buf::new(),
-                Settings::default(),
-                size,
-                self.position,
-            )
+            write_offsets(self.offsets, &mut PlainXRefWriter(&mut sink))?;
+            trailer
         };
         sink.write_all(&trailer)?;
         sink.flush()?;
@@ -603,7 +619,7 @@ impl TrailerData {
         &self,
         mut buf: Buf,
         settings: Settings,
-        size: i32,
+        size: i64,
         offset: usize,
     ) -> Vec<u8> {
         buf.extend(b"trailer\n");
@@ -613,8 +629,12 @@ impl TrailerData {
         finish_trailer(buf, offset, b"\n")
     }
 
-    fn write_into_dict(&self, dict: &mut Dict, xref_len: i32) {
-        dict.pair(Name(b"Size"), xref_len);
+    fn write_into_dict(&self, dict: &mut Dict, xref_len: i64) {
+        let mut size = itoa::Buffer::new();
+        dict.pair(
+            Name(b"Size"),
+            NumberToken::new(size.format(xref_len).as_bytes()).unwrap(),
+        );
 
         if let Some(catalog_id) = self.catalog_id {
             dict.pair(Name(b"Root"), catalog_id);
@@ -650,6 +670,25 @@ impl XRefStreamWriter {
 }
 
 impl XRefStreamWriter {
+    fn write_used_offsets(&mut self, mut offsets: Vec<(Ref, usize)>) -> (i64, Vec<i32>) {
+        offsets.sort_unstable();
+        let mut index = vec![0, 1];
+        let mut last = 0;
+        self.write(0, 0, u16::MAX);
+        for (id, offset) in offsets {
+            let id = id.get();
+            assert!(last < id, "duplicate indirect reference id: {id}");
+            if id - last == 1 {
+                *index.last_mut().unwrap() += 1;
+            } else {
+                index.extend([id, 1]);
+            }
+            self.write(1, offset, 0);
+            last = id;
+        }
+        (i64::from(last) + 1, index)
+    }
+
     fn write(&mut self, entry_type: u8, offset: usize, gen_number: u16) {
         let offset_bytes = (offset as u64).to_be_bytes();
 
@@ -679,11 +718,15 @@ impl XRefWriter for XRefStreamWriter {
     }
 }
 
+fn plain_xref_header(size: i64) -> String {
+    format!("xref\n0 {size}\n")
+}
+
 struct PlainXRefWriter<W>(W);
 
 impl<W: Write> XRefWriter for PlainXRefWriter<W> {
     fn prologue(&mut self, xref_len: i32) -> io::Result<()> {
-        writeln!(self.0, "xref\n0 {xref_len}")
+        self.0.write_all(plain_xref_header(i64::from(xref_len)).as_bytes())
     }
 
     fn write_free_entry(&mut self, offset: usize, gen_number: u16) -> io::Result<()> {
@@ -742,6 +785,52 @@ mod tests {
     }
 
     #[test]
+    fn streaming_rejects_unknown_versions_before_writing() {
+        for version in [(0, 0), (1, 8), (2, 1), (3, 0), (10, 0)] {
+            let mut sink = Vec::new();
+            let error = StreamingPdf::new(&mut sink, version.0, version.1).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(sink.is_empty());
+        }
+        for minor in 0..=7 {
+            StreamingPdf::new(io::sink(), 1, minor).unwrap();
+        }
+        StreamingPdf::new(io::sink(), 2, 0).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn streamed_classic_limit_includes_table_and_trailer() {
+        const LIMIT: usize = 9_999_999_999;
+        let catalog = Ref::new(4);
+        let xref = Ref::new(5);
+        let mut chunk = Chunk::new();
+        chunk.indirect(catalog).start::<Catalog>();
+        let finish = |minor, start| {
+            let mut out = StreamingPdf::new(Vec::new(), 1, minor).unwrap();
+            out.write_chunk(&chunk).unwrap();
+            out.position = start;
+            out.finish(catalog, xref)
+        };
+        let suffix_len = finish(7, 1_000_000_000).unwrap().len() - 16 - chunk.len();
+        let boundary = LIMIT - suffix_len;
+        for minor in [4, 5, 7] {
+            let bytes = finish(minor, boundary).unwrap();
+            let suffix = &bytes[16 + chunk.len()..];
+            assert!(suffix.starts_with(b"xref\n0 5\n"));
+            assert_eq!(boundary + suffix.len(), LIMIT);
+        }
+        assert_eq!(
+            finish(4, boundary + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        for minor in [5, 7] {
+            let bytes = finish(minor, boundary + 1).unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("/Type /XRef"));
+        }
+    }
+
+    #[test]
     fn streaming_chunks_match_pdf_with_large_stream_and_out_of_order_offsets() {
         let catalog = Ref::new(1);
         let pages = Ref::new(3);
@@ -786,6 +875,22 @@ mod tests {
         for offset in [10_000_000_000u64, xref as u64] {
             assert!(bytes.windows(5).any(|w| w == &offset.to_be_bytes()[3..]));
         }
+    }
+
+    #[test]
+    fn large_sparse_table_uses_only_the_written_entries_in_the_xref_stream() {
+        let catalog = Ref::new(1);
+        let xref = Ref::new(i32::MAX);
+        let mut chunk = Chunk::new();
+        chunk.indirect(catalog).start::<Catalog>();
+        chunk.indirect(Ref::new(500_000_000)).primitive(42);
+        let mut out = StreamingPdf::new(Vec::new(), 1, 7).unwrap();
+        out.write_chunk(&chunk).unwrap();
+        let bytes = out.finish(catalog, xref).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/Index [0 2 500000000 1 2147483647 1]"));
+        assert!(text.contains("/Size 2147483648"));
+        assert!(text.contains("/Length 16"));
     }
 
     #[test]
